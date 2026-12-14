@@ -35,6 +35,8 @@ func mcpResult(t *testing.T, p *plugin, tool string, args any, life any, wantErr
 	return body
 }
 
+const testNamespace = "/apps/demo/envs/DEV/clusters/default/namespaces/sensitive"
+
 func mcpFixture(t *testing.T) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 	logins, requests := &atomic.Int32{}, &atomic.Int32{}
@@ -56,6 +58,14 @@ func mcpFixture(t *testing.T) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
 			return
 		}
 		requests.Add(1)
+		if r.URL.Path == "/portal"+testNamespace+"/items" && r.Method == "GET" {
+			fmt.Fprint(w, `[{"key":"db.password","value":"config-secret","comment":"unrelated"},{"key":"api-key","value":"second-secret"},{"key":"session.token","value":"private-password"},{"key":"timeout","value":"30"}]`)
+			return
+		}
+		if r.URL.Path == "/portal"+testNamespace {
+			fmt.Fprint(w, `{"items":[{"item":{"key":"db.password","value":"config-secret"},"oldValue":"previous-secret","newValue":"config-secret"},{"item":{"key":"content","value":"password: file-secret"}}]}`)
+			return
+		}
 		if strings.Contains(r.URL.Path, "/export") {
 			w.Header().Set("Content-Type", "application/zip")
 			fmt.Fprint(w, "password=archive-secret")
@@ -152,7 +162,7 @@ func TestMCPDiscoveryHasNoEffectsAndMatchesManifest(t *testing.T) {
 				Annotations map[string]any
 			}
 		}
-		if json.Unmarshal(b, &discovered) != nil || len(discovered.Tools) != 5 {
+		if json.Unmarshal(b, &discovered) != nil || len(discovered.Tools) != 6 {
 			t.Fatalf("invalid discovery %s", b)
 		}
 		manifestBytes, err := os.ReadFile("../manifest.json")
@@ -180,7 +190,7 @@ func TestMCPDiscoveryHasNoEffectsAndMatchesManifest(t *testing.T) {
 				}
 			}
 		}
-		want := map[string]string{"apollo_read": "read", "apollo_session": "read", "apollo_write": "write", "apollo_admin": "full", "apollo_authorize_consumer": "full"}
+		want := map[string]string{"apollo_read": "read", "apollo_read_sensitive_config": "read", "apollo_session": "read", "apollo_write": "write", "apollo_admin": "full", "apollo_authorize_consumer": "full"}
 		if contributions != 1 || len(declarations) != len(want) {
 			t.Fatal("MCP declarations missing or divergent")
 		}
@@ -296,6 +306,70 @@ func TestMCPRedactsManagedSecretsAndErrorsAndWithholdsBinaryExports(t *testing.T
 		}
 		if strings.Contains(path, "export") && r["binaryOmitted"] != true {
 			t.Fatalf("raw export not withheld: %s", b)
+		}
+	}
+}
+
+func TestMCPSensitiveConfigRequiresCurrentConnectionOptIn(t *testing.T) {
+	server, logins, _ := mcpFixture(t)
+	plugin := newPlugin()
+	life := lifecycle(server.URL, "a", "alice", "private-password")
+	connection := life["connection"].(map[string]any)
+	connection["read_only"] = true
+	config := connection["external_config"].(map[string]any)
+	const tool = "apollo_read_sensitive_config"
+	args := map[string]any{"path": testNamespace + "/items", "key": "db.password"}
+	mcpResult(t, plugin, tool, args, life, true)
+	config["mcp_allow_sensitive_config"] = "true"
+	mcpResult(t, plugin, tool, args, life, true)
+	config["mcp_allow_sensitive_config"] = true
+	for _, invalid := range []map[string]any{
+		{"path": "/apps/demo/envs/DEV/accesskeys", "key": "db.password"},
+		{"path": testNamespace + "/items?extra=true", "key": "db.password"},
+		{"path": testNamespace + "/items", "key": ""},
+		{"path": testNamespace + "/items", "key": "db.password", "method": "PUT"},
+	} {
+		mcpResult(t, plugin, tool, invalid, life, true)
+	}
+	if logins.Load() != 0 {
+		t.Fatal("unauthorized or invalid request reached Apollo")
+	}
+	result := mcpResult(t, plugin, tool, args, life, false)
+	data := result["data"].(map[string]any)
+	if len(data) != 2 || data["key"] != "db.password" || data["value"] != "config-secret" {
+		t.Fatalf("expected only the requested entry: %v", result)
+	}
+	args["key"] = "session.token"
+	result = mcpResult(t, plugin, tool, args, life, false)
+	if result["data"].(map[string]any)["value"] != "[REDACTED]" {
+		t.Fatal("connection credential disclosed")
+	}
+	args["key"] = "missing"
+	mcpResult(t, plugin, tool, args, life, true)
+	config["mcp_allow_sensitive_config"] = false
+	args["key"] = "db.password"
+	mcpResult(t, plugin, tool, args, life, true)
+	if logins.Load() != 3 {
+		t.Fatal("disabled connection still contacted Apollo")
+	}
+}
+
+func TestMCPNormalReadAlwaysRedactsSensitiveConfig(t *testing.T) {
+	server, _, _ := mcpFixture(t)
+	life := lifecycle(server.URL, "a", "alice", "private-password")
+	config := life["connection"].(map[string]any)["external_config"].(map[string]any)
+	args := map[string]any{"method": "GET", "path": testNamespace + "/items", "mcp_allow_sensitive_config": true}
+	mcpResult(t, newPlugin(), "apollo_read", args, life, true)
+	delete(args, "mcp_allow_sensitive_config")
+	for _, enabled := range []bool{false, true} {
+		config["mcp_allow_sensitive_config"] = enabled
+		for _, path := range []string{testNamespace + "/items", testNamespace} {
+			args["path"] = path
+			result := mcpResult(t, newPlugin(), "apollo_read", args, life, false)
+			encoded, _ := json.Marshal(result)
+			if strings.Contains(string(encoded), "-secret") || strings.HasSuffix(path, "/items") && !strings.Contains(string(encoded), `"value":"30"`) {
+				t.Fatalf("incorrect read masking: %s", encoded)
+			}
 		}
 	}
 }

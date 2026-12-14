@@ -2,9 +2,36 @@
 
 DBX issue [#12466](https://github.com/t8y2/dbx/issues/12466).
 
+## 0.3.0 Sensitive MCP reads
+
+The current source version is **0.3.0**. See the [release notes](docs/release-notes-v0.3.0.md).
+
+Sensitive configuration reads are **off by default** for both new and existing
+Apollo connections. Ordinary `apollo_read` previews stay redacted even after opt-in.
+They mask recognized secret names, previous values for those items, and Apollo
+file namespace `content`. Name-based masking cannot identify every secret stored
+under an ordinary key. Only grant access to connections you trust the client to read.
+
+1. In Settings → MCP → Capabilities → Apollo Portal Console, check that
+   `apollo_read_sensitive_config` is enabled under Read Sensitive Configuration.
+   DBX controls this external tool switch and may already show it as enabled.
+2. Edit the saved Apollo connection, enable **Allow MCP and AI to read sensitive
+   configuration values**, and save. Only this connection setting grants opt-in.
+   It also applies to the built-in AI when authorized. Reconnect open sessions
+   to load the saved setting.
+3. Call `apollo_read_sensitive_config` with an exact items `path` and `key`, e.g.
+   `{"path":"/apps/demo/envs/DEV/clusters/default/namespaces/application/items","key":"db.password"}`.
+   The tool uses the existing read-only GET and returns only the selected entry.
+   For file namespaces, `content` can contain the entire file. The selected value
+   can enter the client's chat history. Connection credentials remain masked.
+
+To revoke access for both surfaces, disable the connection setting, save and
+reconnect. Repeat the same call to verify it is denied before Portal login.
+Disabling the tool in MCP settings alone blocks it on the external server.
+
 ## 0.2.2 Store Update And CI Provenance
 
-The current source version is **0.2.2**, the first Store update since **0.1.3**.
+Version **0.2.2** was the first Store update candidate since **0.1.3**.
 Neither **0.2.0** nor **0.2.1** entered the Store, so the user-visible change is
 the five-tool MCP bridge, not only a metadata patch: read (`apollo_read`,
 `apollo_session`), write (`apollo_write`) and full-access administration
@@ -16,13 +43,13 @@ UI behavior is unchanged, including the known visual/native acceptance gaps.
 The update also removes the unsupported `mcpTools` Store metadata field that
 blocked release import. Source is pinned to
 [`v0.2.2`](https://github.com/caichangqing1120/dbx-plugin-apollo/tree/v0.2.2).
-The new release must be built by clean CI through the official reusable workflow,
-with complete VCS provenance verified by the release helper before publication or
-Store resubmission. CI, provenance verification, publication and Store signing are
-pending delivery gates, not results established by these source edits.
+The [0.2.2 release](https://github.com/caichangqing1120/dbx-plugin-apollo/releases/tag/v0.2.2)
+is available on GitHub.
 [0.2.2 notes](docs/release-notes-v0.2.2.md) record the complete Store-facing change
 and release requirements. [0.2.1 notes](docs/release-notes-v0.2.1.md) and
 [0.2.0 notes](docs/release-notes-v0.2.0.md) remain immutable historical records.
+
+## MCP setup and tools
 
 Use matching updated DBX Desktop and standalone `dbx-mcp` versions implementing the
 manifest/tool access contract verified against DBX upstream `8c2bbe35b`. The existing
@@ -38,12 +65,13 @@ Call safety policies; a plugin-side confirmation never grants or elevates access
 | Tool | Maximum Access | Behavior |
 | --- | --- | --- |
 | `apollo_read` | read | Allowlisted read-only service APIs, including syntax/diff computation and redacted export metadata |
+| `apollo_read_sensitive_config` | read | One exact configuration key after explicit connection opt-in |
 | `apollo_session` | read | Host lifecycle identity/read-only metadata only |
 | `apollo_write` | write | Favorites, single configuration items and creation of clusters/namespaces/gray branches |
 | `apollo_admin` | full | Confirmed destructive/bulk, releases/rollback, import, users, roles, access keys and system administration |
 | `apollo_authorize_consumer` | full | Confirmed grant by consumer appId; existing token resolved backend-side and never returned |
 
-The method/path/query allowlist and complete capability inventory are in
+The 0.2.2 method/path/query allowlist and capability inventory are in
 [`docs/specs/002-mcp-tools/plan.md`](docs/specs/002-mcp-tools/plan.md). Requests use
 the same service methods and 4 MiB transport/25-second timeout as the UI. Model
 arguments cannot supply connection credentials, endpoints or routing. Each external
@@ -63,8 +91,9 @@ Contextual UI-only modal previews, in-use rechecks and multi-screen wizard state
 not replayed by MCP. Review the exact service method/path/body before full-access
 approval; the MCP API workflow is not a 1:1 automation of the interactive UI.
 
-MCP results are untrusted service data: credential-named fields, secret-named config
-values and known authentication secrets are redacted; output is bounded to 512 KiB.
+MCP results are untrusted service data. Ordinary previews redact credential-named
+fields and secret-named configuration values. All tools mask known connection
+secrets and limit output to 512 KiB.
 Managed access keys/consumer tokens are never returned. Binary and unstructured file
 exports return metadata only, **not full-fidelity backup/export bytes**. The existing
 UI's deliberate raw export/reveal behavior and file-transfer APIs are unchanged.

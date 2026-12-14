@@ -20,6 +20,8 @@ import (
 
 type mcpRoute struct{ method, path, query, access string }
 
+const mcpItemsPath = "/apps/{app}/envs/{env}/clusters/{cluster}/namespaces/{namespace}/items"
+
 // This is the finite service surface used by ApolloClient, not a general HTTP proxy.
 // Query names are part of the route contract: unknown parameters cannot select a
 // different operation on an otherwise read-only endpoint.
@@ -52,7 +54,7 @@ var mcpRoutes = []mcpRoute{
 	{"GET", "/apps/{app}/envs/{env}/clusters/{cluster}", "", "read"},
 	{"GET", "/apps/{app}/envs/{env}/clusters/{cluster}/namespaces", "", "read"},
 	{"GET", "/apps/{app}/envs/{env}/clusters/{cluster}/namespaces/{namespace}", "", "read"},
-	{"GET", "/apps/{app}/envs/{env}/clusters/{cluster}/namespaces/{namespace}/items", "", "read"},
+	{"GET", mcpItemsPath, "", "read"},
 	{"GET", "/apps/{app}/envs/{env}/clusters/{cluster}/namespaces/{namespace}/commits", "key,page,size", "read"},
 	{"GET", "/apps/{app}/envs/{env}/clusters/{cluster}/namespaces/{namespace}/releases/histories", "page,size", "read"},
 	{"GET", "/apps/{app}/envs/{env}/clusters/{cluster}/namespaces/{namespace}/releases/all", "page,size", "read"},
@@ -139,6 +141,7 @@ type mcpArguments struct {
 	ConnectionID      string            `json:"connectionId,omitempty"`
 	Method            string            `json:"method,omitempty"`
 	Path              string            `json:"path,omitempty"`
+	Key               string            `json:"key,omitempty"`
 	Headers           map[string]string `json:"headers,omitempty"`
 	BodyBase64        string            `json:"bodyBase64,omitempty"`
 	Phase             string            `json:"phase,omitempty"`
@@ -191,6 +194,7 @@ func mcpTools() any {
 	tools := []any{}
 	for _, entry := range []struct{ name, access, description string }{
 		{"apollo_read", "read", "Read allowlisted Apollo service APIs and redacted configuration/export previews. Raw binary exports and managed credentials are withheld. POST is only syntax-check or diff; readonly connections retain the existing non-GET restriction."},
+		{"apollo_read_sensitive_config", "read", "Read one exact Apollo configuration value, including secrets, only when explicitly enabled on the saved connection. Use apollo_read for redacted previews."},
 		{"apollo_write", "write", "Ordinary allowlisted Apollo changes: favorites, single items, new clusters/namespaces/gray branches. No destructive, bulk or administrator operations."},
 		{"apollo_admin", "full", "Destructive, bulk, release/rollback, import, access-key, role, user and system administration APIs. First prepare, explicitly review the request, then execute with the returned single-use confirmationToken. Never automatically confirm."},
 		{"apollo_authorize_consumer", "full", "Authorize an existing consumer by consumerAppId. Token is resolved backend-side, never accepted or returned. Two-phase prepare/execute confirmation is mandatory."},
@@ -198,7 +202,11 @@ func mcpTools() any {
 	} {
 		props := map[string]any{"connectionId": map[string]any{"type": "string", "description": "Optional assertion; must equal lifecycle.connection.id. The host supplies lifecycle, not model arguments."}}
 		required := []string{}
-		if entry.name == "apollo_authorize_consumer" {
+		if entry.name == "apollo_read_sensitive_config" {
+			props["path"] = map[string]any{"type": "string", "maxLength": 8192, "description": "Namespace items path without query: " + mcpItemsPath}
+			props["key"] = map[string]any{"type": "string", "minLength": 1, "description": "Exact configuration key, case sensitive"}
+			required = []string{"path", "key"}
+		} else if entry.name == "apollo_authorize_consumer" {
 			props["consumerAppId"] = map[string]any{"type": "string", "minLength": 1, "maxLength": 512}
 			props["type"] = map[string]any{"type": "string", "enum": []string{"AppRole", "NamespaceRole"}}
 			props["envs"] = map[string]any{"type": "string", "description": "Comma-separated environment names; empty means the existing Portal default."}
@@ -416,7 +424,7 @@ func (p *plugin) mcpCall(raw json.RawMessage) any {
 	}
 	access := ""
 	switch envelope.Tool {
-	case "apollo_read", "apollo_session":
+	case "apollo_read", "apollo_read_sensitive_config", "apollo_session":
 		access = "read"
 	case "apollo_write":
 		access = "write"
@@ -430,6 +438,9 @@ func (p *plugin) mcpCall(raw json.RawMessage) any {
 		return mcpFailure("Invalid or unknown MCP arguments")
 	}
 	allowed := "connectionId,method,path,headers,bodyBase64"
+	if envelope.Tool == "apollo_read_sensitive_config" {
+		allowed = "connectionId,path,key"
+	}
 	if envelope.Tool == "apollo_session" {
 		allowed = "connectionId"
 	}
@@ -486,7 +497,16 @@ func (p *plugin) mcpCall(raw json.RawMessage) any {
 		return mcpEnvelope(map[string]any{"connectionId": life.Connection.ID, "readOnly": life.Connection.ReadOnly}, false)
 	}
 	var request requestParams
-	if envelope.Tool == "apollo_authorize_consumer" {
+	if envelope.Tool == "apollo_read_sensitive_config" {
+		if life.Connection.Config["mcp_allow_sensitive_config"] != true {
+			return mcpFailure("Sensitive MCP reads are disabled on this Apollo connection")
+		}
+		path, err := relativePath(args.Path)
+		if err != nil || len(args.Path) > 8192 || path.RawQuery != "" || path.ForceQuery || !mcpPathMatch(mcpItemsPath, path.Path) || args.Key == "" {
+			return mcpFailure("An exact namespace items path and configuration key are required")
+		}
+		request = requestParams{Method: "GET", Path: args.Path}
+	} else if envelope.Tool == "apollo_authorize_consumer" {
 		if args.Method != "" || args.Path != "" || len(args.Headers) > 0 || args.BodyBase64 != "" || !safeMCPSegment(args.ConsumerAppID) || args.Namespace == nil || !safeMCPSegment(args.Namespace.AppID) || (args.Type != "AppRole" && args.Type != "NamespaceRole") || args.Type == "NamespaceRole" && !safeMCPSegment(args.Namespace.NamespaceName) || len(args.Envs) > 2048 || strings.ContainsFunc(args.Envs, unicode.IsControl) {
 			return mcpFailure("Invalid consumer authorization parameters")
 		}
@@ -549,6 +569,22 @@ func (p *plugin) mcpCall(raw json.RawMessage) any {
 		return mcpEnvelope(map[string]any{"status": response.Status, "error": fmt.Sprintf("Apollo service returned HTTP %d", response.Status)}, true)
 	}
 	data, _ := base64.StdEncoding.DecodeString(response.BodyBase64)
+	if envelope.Tool == "apollo_read_sensitive_config" {
+		var items []struct {
+			Key   string  `json:"key"`
+			Value *string `json:"value"`
+		}
+		if json.Unmarshal(data, &items) != nil {
+			return mcpFailure("Invalid Apollo configuration response")
+		}
+		for _, item := range items {
+			if item.Key == args.Key && item.Value != nil {
+				entry := map[string]any{"key": mcpRedact(item.Key, secrets, 0), "value": mcpRedact(*item.Value, secrets, 0)}
+				return mcpEnvelope(map[string]any{"status": response.Status, "data": entry, "untrusted": true}, false)
+			}
+		}
+		return mcpFailure("Configuration key not found or not visible")
+	}
 	var result any
 	if json.Unmarshal(data, &result) != nil {
 		return mcpEnvelope(map[string]any{"status": response.Status, "binaryOmitted": true, "bytes": len(data), "untrusted": true, "message": "Raw binary/unstructured export omitted to avoid exposing embedded managed secrets; use the authorized UI for full-fidelity export"}, false)
@@ -592,18 +628,29 @@ func mcpSensitiveName(name string) bool {
 	return false
 }
 
+func mcpSensitiveEntry(entry map[string]any) bool {
+	item, _ := entry["item"].(map[string]any)
+	for _, field := range []any{entry["key"], entry["name"], entry["configKey"], item["key"]} {
+		if name, ok := field.(string); ok && (name == "content" || mcpSensitiveName(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func mcpSecretField(key string, value any, sensitiveEntry bool) bool {
+	_, text := value.(string)
+	return mcpSensitiveName(key) || strings.EqualFold(key, "configText") || key == "content" && text ||
+		sensitiveEntry && (key == "value" || key == "configValue" || key == "oldValue" || key == "newValue")
+}
+
 func mcpSecretValues(value any) []string {
 	values := []string{}
 	switch v := value.(type) {
 	case map[string]any:
-		secretEntry := false
-		for _, key := range []string{"key", "name", "configKey"} {
-			if s, ok := v[key].(string); ok && mcpSensitiveName(s) {
-				secretEntry = true
-			}
-		}
+		secretEntry := mcpSensitiveEntry(v)
 		for key, item := range v {
-			if mcpSensitiveName(key) || strings.EqualFold(key, "configText") || secretEntry && (key == "value" || key == "configValue") {
+			if mcpSecretField(key, item, secretEntry) {
 				if s, ok := item.(string); ok {
 					values = append(values, s)
 				}
@@ -625,12 +672,7 @@ func mcpRedact(value any, secrets []string, depth int) any {
 	switch v := value.(type) {
 	case map[string]any:
 		secrets = append(secrets, mcpSecretValues(v)...)
-		secretEntry := false
-		for _, key := range []string{"key", "name", "configKey"} {
-			if name, ok := v[key].(string); ok && mcpSensitiveName(name) {
-				secretEntry = true
-			}
-		}
+		secretEntry := mcpSensitiveEntry(v)
 		out := map[string]any{}
 		for key, item := range v {
 			outputKey := key
@@ -639,7 +681,7 @@ func mcpRedact(value any, secrets []string, depth int) any {
 					outputKey = strings.ReplaceAll(outputKey, secret, "[REDACTED]")
 				}
 			}
-			if mcpSensitiveName(key) || secretEntry && (key == "value" || key == "configValue") {
+			if mcpSecretField(key, item, secretEntry) {
 				out[outputKey] = "[REDACTED]"
 			} else {
 				out[outputKey] = mcpRedact(item, secrets, depth+1)
